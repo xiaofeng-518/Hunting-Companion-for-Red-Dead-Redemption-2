@@ -69,8 +69,12 @@ if 'MenuPage::Settings: return kSettingsCount' not in SOURCE or 'constexpr int k
     raise AssertionError("Settings page count does not include the filter-key option")
 if 'if (count > 0)' not in SOURCE[SOURCE.index("// Keep new/unknown catalog groups visible"):SOURCE.index("void build_menu_recipe_list")]:
     raise AssertionError("Empty unknown categories can still be displayed")
-if 'if ((!needsPearson && !needsTrapper) || !blip_texture_dictionary_ready()) return;' not in SOURCE:
-    raise AssertionError("Vendor icons and animal recommendations are not independently gated")
+hud = SOURCE.split("void update_hud()", 1)[1].split("// In-game compendium menu", 1)[0]
+low_quality_gate = 'if (belowPerfect && !needsPearson && !needsTrapper) return;'
+if low_quality_gate not in hud or hud.index(low_quality_gate) > hud.index('draw_hunting_recommendation_icons'):
+    raise AssertionError("Unneeded low-quality targets must hide both vendor and weapon hints")
+if 'if ((!needsPearson && !needsTrapper) || !blip_texture_dictionary_ready()) return;' not in hud:
+    raise AssertionError("Other targets must still show weapon advice independently of vendor demand")
 if "playerMoney" in SOURCE:
     raise AssertionError("Unverified wallet-count logic must not be used")
 craftable_block = SOURCE.split("bool recipe_materials_ready", 1)[1].split(

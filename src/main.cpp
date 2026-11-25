@@ -117,6 +117,7 @@ constexpr std::uint64_t kGetItemsetSize = 0x55F2E375AC6018A9ull;
 constexpr std::uint64_t kGetIndexedItemInItemset = 0x275A2E2C0FAB7612ull;
 constexpr std::uint64_t kGetEntityFromItem = 0xEE04C0AFD4EFAF0Eull;
 constexpr std::uint64_t kDoesEntityExist = 0xD42BD6EB2E0F1677ull;
+constexpr std::uint64_t kIsEntityDead = 0x7D5B1F88E7504BBAull;
 constexpr std::uint64_t kIsEntityAPed = 0xCF8176912DDA4EA5ull;
 constexpr std::uint64_t kGetIsCarriablePelt = 0x255B6DB4E3AD3C3Eull;
 constexpr std::uint64_t kGetCarcassFromPelt = 0x2A77EF9BEC8518F4ull;
@@ -1470,10 +1471,9 @@ const char* source_species(std::uint32_t materialHash) noexcept {
     return nullptr;
 }
 
-// True when the vendor still needs a material this animal can give: a
-// legendary animal gives only its legendary pelt, any other animal only the
-// ordinary materials of its species.
-bool species_needed(const VendorDemand& vendor, const char* species, bool legendary) noexcept {
+// Match a still-needed material to the focused animal's species and quality.
+bool species_needed(const VendorDemand& vendor, const char* species, bool legendary,
+                    bool belowPerfect) noexcept {
     if (!vendor.ready || species == nullptr) return false;
     for (std::size_t i = 0; i < vendor.count; ++i) {
         const auto& material = vendor.materials[i];
@@ -1482,7 +1482,9 @@ bool species_needed(const VendorDemand& vendor, const char* species, bool legend
         if (source == nullptr || std::strcmp(source, species) != 0) continue;
         const char* name = find_material_name(material.hash);
         const bool legendaryMaterial = name != nullptr && std::strstr(name, "Legendary") != nullptr;
-        if (legendaryMaterial == legendary) return true;
+        if (legendaryMaterial != legendary) continue;
+        if (belowPerfect && name != nullptr && std::strstr(name, "Perfect") != nullptr) continue;
+        return true;
     }
     return false;
 }
@@ -2609,9 +2611,17 @@ void update_hud() noexcept {
     const bool legendary = is_legendary_animal(focusedEntity);
     if (species == nullptr && recommendation == nullptr && !legendary) return;
 
-    const bool needsPearson = !g_pearsonUnavailable && species != nullptr &&
-                              species_needed(g_tracker.pearson.demand, species, legendary);
-    const bool needsTrapper = species != nullptr && species_needed(g_tracker.trapper.demand, species, legendary);
+    // Filter live ordinary targets only. An unknown grade is not a low grade.
+    bool belowPerfect = false;
+    if (!legendary && invoke_native<int>(kIsEntityAPed, focusedEntity) &&
+        !invoke_native<int>(kIsEntityDead, focusedEntity)) {
+        const int quality = invoke_native<int>(kGetPedQuality, focusedEntity);
+        belowPerfect = quality == 0 || quality == 1;
+    }
+    const bool needsPearson = !g_pearsonUnavailable &&
+                              species_needed(g_tracker.pearson.demand, species, legendary, belowPerfect);
+    const bool needsTrapper = species_needed(g_tracker.trapper.demand, species, legendary, belowPerfect);
+    if (belowPerfect && !needsPearson && !needsTrapper) return;
 
     HudIconLayout layout{};
     if (!get_hud_icon_layout(&layout)) return;

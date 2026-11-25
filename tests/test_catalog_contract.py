@@ -50,7 +50,7 @@ PEARSON_STORY = (
     "invoke_native<int>(kMissionDataWasCompleted, kPearsonEndMission) != 0",
     "g_pearsonUnavailable = missionDone || playingJohn;",
     "if (index == kRootPearson) return g_pearsonUnavailable;",
-    "const bool needsPearson = !g_pearsonUnavailable && species != nullptr &&",
+    "const bool needsPearson = !g_pearsonUnavailable &&",
     "i < g_tracker.pearson.recipeCount && !g_pearsonUnavailable;",
     "for (int vendorIndex = g_pearsonUnavailable ? 1 : 0; vendorIndex < 2; ++vendorIndex) {",
     "g_pearsonUnavailable = g_pearsonSetting == 0;",
