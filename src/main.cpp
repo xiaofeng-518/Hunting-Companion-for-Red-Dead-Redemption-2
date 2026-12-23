@@ -6,6 +6,7 @@
 // progress, inventory, transactions, vendor stock, and save data are never changed.
 
 #include <windows.h>
+#include <winver.h>
 #include "localization.hpp"
 #include "native_fonts.hpp"
 #include "font_catalog.hpp"
@@ -35,6 +36,7 @@ using ScriptWaitFn = void (*)(DWORD);
 using NativeInitFn = void (*)(std::uint64_t);
 using NativePush64Fn = void (*)(std::uint64_t);
 using NativeCallFn = std::uint64_t* (*)();
+using GetScriptGlobalFn = std::uint64_t* (*)(int);
 
 struct ScriptHookApi {
     ScriptRegisterFn registerScript{};
@@ -44,6 +46,7 @@ struct ScriptHookApi {
     NativeInitFn nativeInit{};
     NativePush64Fn nativePush64{};
     NativeCallFn nativeCall{};
+    GetScriptGlobalFn getScriptGlobal{};
 };
 ScriptHookApi g_api{};
 HMODULE g_module{};
@@ -68,6 +71,7 @@ bool resolve_script_hook() noexcept {
     g_api.nativeInit = resolve_export<NativeInitFn>(hook, "?nativeInit@@YAX_K@Z");
     g_api.nativePush64 = resolve_export<NativePush64Fn>(hook, "?nativePush64@@YAX_K@Z");
     g_api.nativeCall = resolve_export<NativeCallFn>(hook, "?nativeCall@@YAPEA_KXZ");
+    g_api.getScriptGlobal = resolve_export<GetScriptGlobalFn>(hook, "?getGlobalPtr@@YAPEA_KH@Z");
     return g_api.registerScript && g_api.unregisterScript && g_api.wait &&
            g_api.nativeInit && g_api.nativePush64 && g_api.nativeCall;
 }
@@ -142,6 +146,7 @@ constexpr std::uint64_t kGetEntityModel = 0xDA76A9F39210D365ull;
 constexpr std::uint64_t kRequestStreamedTextureDict = 0xC1BA29DF5631B0F8ull;
 constexpr std::uint64_t kHasStreamedTextureDictLoaded = 0x54D6900929CCF162ull;
 constexpr std::uint64_t kDrawSprite = 0xC9884ECADE94CB34ull;
+constexpr std::uint64_t kIsUiAppActiveByHash = 0x25B7A0206BDFAC76ull;
 constexpr std::uint64_t kGetScreenResolution = 0x66773C92835D0909ull;
 constexpr std::uint64_t kDrawRect = 0x405224591DF02025ull;
 constexpr std::uint64_t kVarString = 0xFA925AC00EB830B9ull;
@@ -808,6 +813,19 @@ struct VendorDemand {
     int unownedRecipes{};
 };
 
+template <typename Demand>
+auto* find_vendor_material(Demand& demand, std::uint32_t hash) noexcept {
+    for (std::size_t i = 0; i < demand.count; ++i) {
+        if (demand.materials[i].hash == hash) return &demand.materials[i];
+    }
+    return decltype(&demand.materials[0]){};
+}
+
+void update_material_stock(MaterialNeed& material, int count) noexcept {
+    material.vendorStock = count;
+    material.stillNeeded = std::max(0, material.totalRequired - count);
+}
+
 struct RecipeCost { std::uint32_t hash{}; int amount{}; };
 
 struct RecipeEntry {
@@ -897,6 +915,9 @@ void reset_trivially(T& value) noexcept {
     std::memset(static_cast<void*>(&value), 0, sizeof(T));
 }
 SRWLOCK g_trackerLock = SRWLOCK_INIT;
+// Incremented under the tracker lock when the sale screen records a stock
+// change. A yielding catalog scan must not overwrite that change.
+std::uint64_t g_trapperStockRevision = 0;
 
 // Visible scan telemetry: expose the exact initialization stage and bounded
 // progress so slow vendor scans do not look like a permanently frozen menu.
@@ -1307,6 +1328,17 @@ void scan_vendor_catalog(VendorState& state, std::uint32_t shopHash,
     set_scan_progress(rawCount);
 }
 
+void scan_vendor_stock(VendorDemand& demand, int inventoryId, Guid* root,
+                       std::uint32_t storageSlot, ScanStage stage) noexcept {
+    set_scan_stage(stage, static_cast<int>(demand.count));
+    for (std::size_t i = 0; i < demand.count; ++i) {
+        auto& material = demand.materials[i];
+        update_material_stock(material, vendor_material_count(inventoryId, root, material.hash, storageSlot));
+        set_scan_progress(static_cast<int>(i + 1));
+        scan_yield();
+    }
+}
+
 bool build_tracker_state() noexcept {
     InterlockedExchange(&g_scanStartedTick, static_cast<LONG>(GetTickCount()));
     InterlockedExchange(&g_scanError, 0);
@@ -1364,24 +1396,13 @@ bool build_tracker_state() noexcept {
         return false;
     }
 
-    set_scan_stage(ScanStage::PearsonStock, static_cast<int>(pearson.demand.count));
-    for (std::size_t i = 0; i < pearson.demand.count; ++i) {
-        auto& material = pearson.demand.materials[i];
-        material.vendorStock = vendor_material_count(inventoryId, &rootGuid,
-                                                      material.hash, kPearsonStorageSlot);
-        material.stillNeeded = std::max(0, material.totalRequired - material.vendorStock);
-        set_scan_progress(static_cast<int>(i + 1));
-        scan_yield();
+    scan_vendor_stock(pearson.demand, inventoryId, &rootGuid, kPearsonStorageSlot, ScanStage::PearsonStock);
+    std::uint64_t trapperStockRevision = 0;
+    {
+        TrackerReadLock lock;
+        trapperStockRevision = g_trapperStockRevision;
     }
-    set_scan_stage(ScanStage::TrapperStock, static_cast<int>(trapper.demand.count));
-    for (std::size_t i = 0; i < trapper.demand.count; ++i) {
-        auto& material = trapper.demand.materials[i];
-        material.vendorStock = vendor_material_count(inventoryId, &rootGuid,
-                                                      material.hash, kTrapperGiveStorageSlot);
-        material.stillNeeded = std::max(0, material.totalRequired - material.vendorStock);
-        set_scan_progress(static_cast<int>(i + 1));
-        scan_yield();
-    }
+    scan_vendor_stock(trapper.demand, inventoryId, &rootGuid, kTrapperGiveStorageSlot, ScanStage::TrapperStock);
 
     // Read the game's own challenge rank totals. These calls do not advance,
     // reset, or otherwise modify challenge progress. Validate each category
@@ -1402,6 +1423,12 @@ bool build_tracker_state() noexcept {
     }
 
     AcquireSRWLockExclusive(&g_trackerLock);
+    while (trapperStockRevision != g_trapperStockRevision) {
+        trapperStockRevision = g_trapperStockRevision;
+        ReleaseSRWLockExclusive(&g_trackerLock);
+        scan_vendor_stock(trapper.demand, inventoryId, &rootGuid, kTrapperGiveStorageSlot, ScanStage::TrapperStock);
+        AcquireSRWLockExclusive(&g_trackerLock);
+    }
     g_tracker.pearson = pearson;
     g_tracker.trapper = trapper;
     g_tracker.challenges = challenges;
@@ -2131,6 +2158,22 @@ void draw_vendor_icon(const char* spriteName, float centerX, float centerY,
                         width, height, 0.0f, red, green, blue, 255, false);
 }
 
+struct VendorIconStyle {
+    int red, green, blue;
+};
+constexpr VendorIconStyle kPearsonIcon{245, 184, 72};
+constexpr VendorIconStyle kTrapperIcon{100, 190, 245};
+
+void draw_pearson_icon(float x, float y, float width, float height) noexcept {
+    draw_vendor_icon("blip_shop_butcher", x, y, width, height,
+                     kPearsonIcon.red, kPearsonIcon.green, kPearsonIcon.blue);
+}
+
+void draw_trapper_icon(float x, float y, float width, float height) noexcept {
+    draw_vendor_icon("blip_shop_animal_trapper", x, y, width, height,
+                     kTrapperIcon.red, kTrapperIcon.green, kTrapperIcon.blue);
+}
+
 bool inventory_texture_dictionary_ready() noexcept {
     constexpr const char* kInventoryTextureDictionary = "inventory_items";
     if (invoke_native<int>(kHasStreamedTextureDictLoaded, kInventoryTextureDictionary) != 0) {
@@ -2555,13 +2598,11 @@ void draw_vendor_icons(const HudIconLayout& layout, bool pearson, bool trapper) 
     const float scale = hud_scale(kHudVendors);
     if (pearson) {
         const HudPoint at = hud_place(kHudVendors, layout.pearsonCenterX, layout.centerY, layout);
-        draw_vendor_icon("blip_shop_butcher", at.x, at.y, layout.width * scale, layout.height * scale,
-                         245, 184, 72);
+        draw_pearson_icon(at.x, at.y, layout.width * scale, layout.height * scale);
     }
     if (trapper) {
         const HudPoint at = hud_place(kHudVendors, layout.trapperCenterX, layout.centerY, layout);
-        draw_vendor_icon("blip_shop_animal_trapper", at.x, at.y, layout.width * scale, layout.height * scale,
-                         100, 190, 245);
+        draw_trapper_icon(at.x, at.y, layout.width * scale, layout.height * scale);
     }
 }
 
@@ -3492,13 +3533,6 @@ std::size_t build_detail_lines(const RecipeEntry* recipe, DetailLine* lines,
         }
     }
     return count;
-}
-
-const MaterialNeed* find_vendor_material(const VendorDemand& demand, std::uint32_t hash) noexcept {
-    for (std::size_t i = 0; i < demand.count; ++i) {
-        if (demand.materials[i].hash == hash) return &demand.materials[i];
-    }
-    return nullptr;
 }
 
 bool recipe_materials_ready(const VendorState& vendor, const RecipeEntry& recipe) noexcept {
@@ -4736,6 +4770,124 @@ void draw_text(const char* text, float x, float y, float referencePixelHeight,
 void draw_text_raw(const char* text, float x, float y, float referencePixelHeight,
                    int red = 232, int green = 226, int blue = 213, int alpha = 255) noexcept {
     draw_text_impl(text, x, y, referencePixelHeight, red, green, blue, alpha, false);
+}
+
+bool supports_trapper_sale_panel() {
+    // These script global indices are for the 1491.50 scripts. Leave the
+    // existing HUD and compendium usable on every other game build.
+    if (!g_api.getScriptGlobal) return false;
+    wchar_t executable[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    DWORD unused = 0;
+    const DWORD bytes = GetFileVersionInfoSizeW(executable, &unused);
+    if (bytes == 0) return false;
+    std::string buffer(bytes, '\0');
+    if (!GetFileVersionInfoW(executable, 0, bytes, buffer.data())) return false;
+    void* value = nullptr;
+    UINT size = 0;
+    if (!VerQueryValueW(buffer.data(), L"\\", &value, &size) ||
+        size < sizeof(VS_FIXEDFILEINFO) || value == nullptr) return false;
+    const auto& version = *static_cast<const VS_FIXEDFILEINFO*>(value);
+    return version.dwSignature == 0xFEEF04BDu &&
+           version.dwFileVersionMS == MAKELONG(0, 1) &&
+           version.dwFileVersionLS == MAKELONG(50, 1491);
+}
+
+bool trapper_sale_open() noexcept {
+    // satchel_ui_event_handler.c (1491.50): the shop type identifies the
+    // Trapper and the category identifies Sell.
+    constexpr int kShopTypeGlobal = 1914319 + 16855;
+    constexpr int kSatchelCategoryGlobal = 1935689 + 9439;
+    constexpr std::uint32_t kTrapperShopType = 18;
+    const auto* shop = g_api.getScriptGlobal(kShopTypeGlobal);
+    if (!shop || static_cast<std::uint32_t>(*shop) != kTrapperShopType) return false;
+    const auto* category = g_api.getScriptGlobal(kSatchelCategoryGlobal);
+    return category && static_cast<std::uint32_t>(*category) == joaat("SATCHEL_CATEGORY_SELL") &&
+           invoke_native<int>(kIsUiAppActiveByHash, joaat("SATCHEL"));
+}
+
+std::uint32_t selected_trapper_sale_item() noexcept {
+    constexpr int kSatchelItemGlobal = 1935689 + 9440;
+    const auto* item = g_api.getScriptGlobal(kSatchelItemGlobal);
+    return item ? static_cast<std::uint32_t>(*item) : 0;
+}
+
+void refresh_trapper_sale_stock(std::uint32_t item) noexcept {
+    AcquireSRWLockExclusive(&g_trackerLock);
+    auto* need = find_vendor_material(g_tracker.trapper.demand, item);
+    if (need != nullptr) {
+        const int inventoryId = player_inventory_id(invoke_native<int>(kPlayerPedId));
+        Guid emptyParent{};
+        Guid root{};
+        if (inventoryId >= 0 &&
+            get_guid_from_item(inventoryId, &emptyParent, kCharacterSlot, kSlotNone, &root) &&
+            guid_is_valid(&root)) {
+            const int stock = vendor_material_count(inventoryId, &root, item, kTrapperGiveStorageSlot);
+            if (stock != need->vendorStock) {
+                update_material_stock(*need, stock);
+                ++g_trapperStockRevision;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_trackerLock);
+}
+
+std::uint32_t update_trapper_sale() noexcept {
+    static bool wasOpen = false;
+    static std::uint32_t previousItem = 0;
+    static DWORD checkedAt = 0;
+    const bool open = trapper_sale_open();
+    if (open && !wasOpen) {
+        // Crafting since the last scan can change the shared recipe total.
+        InterlockedExchange(&g_refreshRequested, 1);
+    }
+    wasOpen = open;
+    const std::uint32_t item = open ? selected_trapper_sale_item() : 0;
+    if (previousItem != 0 && item != previousItem) {
+        // Selling the last unit can move focus before the next timed check.
+        refresh_trapper_sale_stock(previousItem);
+    }
+    const DWORD now = GetTickCount();
+    if (item != 0 && (item != previousItem || now - checkedAt >= 250)) {
+        refresh_trapper_sale_stock(item);
+        checkedAt = now;
+    }
+    previousItem = item;
+    return item;
+}
+
+void draw_trapper_sale_demand(std::uint32_t item) noexcept {
+    if (item == 0 || g_menu.page != MenuPage::Closed || !g_tracker.ready) return;
+    const auto* pearson = find_vendor_material(g_tracker.pearson.demand, item);
+    const auto* trapper = find_vendor_material(g_tracker.trapper.demand, item);
+    const bool needsPearson = !g_pearsonUnavailable && pearson && pearson->stillNeeded > 0;
+    const bool needsTrapper = trapper && trapper->stillNeeded > 0;
+    if ((!needsPearson && !needsTrapper) || !blip_texture_dictionary_ready()) return;
+
+    int screenWidth = 0;
+    int screenHeight = 0;
+    screen_resolution(&screenWidth, &screenHeight);
+    if (screenWidth <= 0 || screenHeight <= 0) return;
+    constexpr float iconY = 0.724f;
+    constexpr float iconHeight = 0.045f;
+    const float iconWidth = iconHeight * static_cast<float>(screenHeight) / static_cast<float>(screenWidth);
+    auto draw_count = [&](const VendorIconStyle& icon, int count, float x) {
+        char label[16]{};
+        std::snprintf(label, sizeof(label), "%d", count);
+        draw_text_raw(label, x + iconWidth / 2 + 0.006f, iconY - 0.015f, 19.0f,
+                      icon.red, icon.green, icon.blue);
+    };
+    constexpr float left = 0.076f;
+    if (needsPearson) {
+        draw_pearson_icon(left, iconY, iconWidth, iconHeight);
+        draw_count(kPearsonIcon, pearson->stillNeeded, left);
+    }
+    if (needsTrapper) {
+        constexpr float trapperX = 0.150f;
+        draw_trapper_icon(trapperX, iconY, iconWidth, iconHeight);
+        draw_count(kTrapperIcon, trapper->stillNeeded, trapperX);
+    }
 }
 
 // Word-wrap short reference copy to a fixed character budget and line count.
@@ -5990,7 +6142,7 @@ void draw_menu() noexcept {
 }
 
 void TrackerRefreshMain() {
-    // One initial scan, then a scan each time the compendium is opened.
+    // One initial scan, then refreshes requested by the compendium or sale UI.
     bool initial = true;
     for (;;) {
         if (initial || InterlockedExchange(&g_refreshRequested, 0) != 0) {
@@ -6007,6 +6159,7 @@ void TrackerRefreshMain() {
 
 void ScriptMain() {
     load_configuration();
+    const bool trapperSalePanelSupported = supports_trapper_sale_panel();
     g_detectedGameLanguage = invoke_native<int>(kGetCurrentLanguage);
     hunting_companion::native_fonts::set_game_language(g_detectedGameLanguage);
     // First load is unconditional: the tables start empty even when the effective
@@ -6015,7 +6168,7 @@ void ScriptMain() {
     hunting_companion::load_ui_localization(g_detectedGameLanguage, effective_language());
 
     // Fallback for ScriptHook builds without the additional-thread export:
-    // vendor catalog data refreshes on compendium open; the haul scan remains a
+    // vendor catalog data refreshes on compendium or sale open; the haul scan remains a
     // lightweight, read-only poll while the menu is visible.
     if (!g_refreshWorkerRegistered) {
         build_tracker_state();
@@ -6056,6 +6209,7 @@ void ScriptMain() {
             }
             update_menu_input();
         }
+        const std::uint32_t saleItem = trapperSalePanelSupported ? update_trapper_sale() : 0;
         if (!g_refreshWorkerRegistered && InterlockedExchange(&g_refreshRequested, 0) != 0) {
             build_tracker_state();
         }
@@ -6067,6 +6221,7 @@ void ScriptMain() {
             TrackerReadLock trackerReadLock;
             update_hud();
             draw_menu();
+            draw_trapper_sale_demand(saleItem);
         }
         g_api.wait(0);
         ++g_frameIndex;

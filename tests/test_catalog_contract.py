@@ -14,7 +14,8 @@ required = [
     "constexpr std::uint32_t kPearsonStorageSlot",
     "constexpr CategoryDefinition kPearsonCategories",
     "scan_vendor_catalog(pearson, kShopPearson, kCostCraftingPearson",
-    "vendor_material_count(inventoryId, &rootGuid",
+    "scan_vendor_stock(pearson.demand, inventoryId, &rootGuid, kPearsonStorageSlot",
+    "vendor_material_count(inventoryId, root, material.hash, storageSlot)",
     '"Pearson", "Trapper", "Search", "Crafting Uses", "Challenges", "Settings", "Close"',
     'draw_vendor_icon("blip_shop_butcher"',
 ]

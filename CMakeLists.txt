@@ -49,7 +49,7 @@ target_compile_definitions(HuntingCompanion PRIVATE
 target_compile_options(HuntingCompanion PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -Os -ffunction-sections)
 # Vendored code: keep its warnings out of our build log.
 set_source_files_properties(${HC_THIRD_PARTY_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
-target_link_libraries(HuntingCompanion PRIVATE user32 imm32)
+target_link_libraries(HuntingCompanion PRIVATE user32 imm32 version)
 target_link_options(HuntingCompanion PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--no-undefined -Wl,--gc-sections -s)
 set_target_properties(HuntingCompanion PROPERTIES PREFIX "" SUFFIX ".asi" OUTPUT_NAME "HuntingCompanion")
 
